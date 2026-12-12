@@ -12,7 +12,7 @@
       .status { font-size: 11px; margin-top: 6px; opacity: 0.8; min-height: 1.2em; }
       .ok { color: #28a745; }
       .err { color: #d9534f; }
-      .settings-link { display: inline-block; font-size: 11px; color: inherit; opacity: 0.7; text-decoration: underline; cursor: pointer; }
+      .settings-link { display: inline-block; width: auto; padding: 0; border: 0; background: none; font-family: inherit; font-size: 11px; color: inherit; opacity: 0.7; text-decoration: underline; cursor: pointer; }
       .settings-link:hover { opacity: 1; }
     </style>
   </head>
@@ -22,7 +22,7 @@
       <button type="button" id="inspect">Pick element</button>
       <button type="button" id="scan">Ask whole page</button>
     </div>
-    <div class="row"><a id="open-options" href="#" class="settings-link">Settings...</a></div>
+    <div class="row"><button type="button" id="open-options" class="settings-link">Settings...</button></div>
     <div id="status" class="status"></div>
     <script type="module" src="popup.ts"></script>
   </body>

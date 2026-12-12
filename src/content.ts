@@ -16,7 +16,38 @@
  * the single content.js output.
  */
 
-import { captureElement, capturePage } from "./lib/capture";
+import { type CaptureLimits, captureElement, capturePage } from "./lib/capture";
+import { DEFAULT_SETTINGS } from "./lib/types";
+
+/** Read the limits fresh each time so an options change applies without a reload. */
+async function captureLimits(): Promise<CaptureLimits> {
+  const d = DEFAULT_SETTINGS;
+  const num = (v: unknown, fallback: number): number => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  try {
+    const s = await chrome.storage.local.get({
+      snapshot_text_chars: d.snapshot_text_chars,
+      snapshot_max_links: d.snapshot_max_links,
+      snapshot_max_images: d.snapshot_max_images,
+      snapshot_max_scripts: d.snapshot_max_scripts,
+    });
+    return {
+      text: num(s.snapshot_text_chars, d.snapshot_text_chars),
+      links: num(s.snapshot_max_links, d.snapshot_max_links),
+      images: num(s.snapshot_max_images, d.snapshot_max_images),
+      scripts: num(s.snapshot_max_scripts, d.snapshot_max_scripts),
+    };
+  } catch {
+    return {
+      text: d.snapshot_text_chars,
+      links: d.snapshot_max_links,
+      images: d.snapshot_max_images,
+      scripts: d.snapshot_max_scripts,
+    };
+  }
+}
 
 (() => {
   // Guard against double-injection: the popup calls
@@ -158,10 +189,11 @@ import { captureElement, capturePage } from "./lib/capture";
     // Deactivate BEFORE capturing so our overlay + inline
     // `cursor: crosshair` on <html> aren't part of the snapshot.
     deactivate();
-    const snapshot = captureElement(el);
-    chrome.runtime
-      .sendMessage({ type: "captured", snapshot })
-      .catch((err) => console.warn("[askpage-content] sendMessage failed", err));
+    void captureLimits().then((limit) => {
+      chrome.runtime
+        .sendMessage({ type: "captured", snapshot: captureElement(el, limit) })
+        .catch((err) => console.warn("[askpage-content] sendMessage failed", err));
+    });
   }
 
   function onKeyDown(e: KeyboardEvent): void {
@@ -200,10 +232,11 @@ import { captureElement, capturePage } from "./lib/capture";
     // Make sure inspect mode is off so we don't leave our overlay /
     // cursor in the snapshot.
     if (inspectActive) deactivate();
-    const snapshot = capturePage();
-    chrome.runtime
-      .sendMessage({ type: "captured", snapshot })
-      .catch((err) => console.warn("[askpage-content] scan-page sendMessage failed", err));
+    void captureLimits().then((limit) => {
+      chrome.runtime
+        .sendMessage({ type: "captured", snapshot: capturePage(limit) })
+        .catch((err) => console.warn("[askpage-content] scan-page sendMessage failed", err));
+    });
   }
 
   // ---------- Auto-collect (scroll + gather by selector) ----------
@@ -457,6 +490,31 @@ import { captureElement, capturePage } from "./lib/capture";
         return true;
       }
       scanWholePage();
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg?.type === "rescan-element") {
+      if (window !== window.top) {
+        sendResponse({ ok: false, skipped: "subframe" });
+        return true;
+      }
+      let target: Element | null = null;
+      try {
+        target = typeof msg.selector === "string" ? document.querySelector(msg.selector) : null;
+      } catch {
+        target = null;
+      }
+      if (!target) {
+        sendResponse({ ok: false, error: "element-not-found" });
+        return true;
+      }
+      if (inspectActive) deactivate();
+      const node = target;
+      void captureLimits().then((limit) => {
+        chrome.runtime
+          .sendMessage({ type: "captured", snapshot: captureElement(node, limit) })
+          .catch((err) => console.warn("[askpage-content] rescan-element failed", err));
+      });
       sendResponse({ ok: true });
       return true;
     }
