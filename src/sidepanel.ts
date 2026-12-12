@@ -11,14 +11,27 @@
  *     and other tools execute on the AgentForge workers, not in the browser.
  *  5. The final answer (agent.result.text) renders as Markdown.
  *
- * A new snapshot (new Pick-element click or new Whole-page scan) starts a fresh
- * session; "Clear conversation" does the same without dropping the snapshot.
+ * Snapshots live in a per-domain workspace (tray + conversation, persisted in
+ * chrome.storage.local). A new scan or pick adds to the tray; "Clear
+ * conversation" starts a fresh session and keeps the snapshots.
  */
 
 import { AgentWS, type QueryOverrides } from "./lib/agent_ws";
 import { loadSettings, uploadFile } from "./lib/api";
 import { renderMarkdown } from "./lib/markdown";
 import type { Attachment, MsgSnapshot, PageSnapshot, Turn, TurnMeta } from "./lib/types";
+import {
+  addSnapshot,
+  buildSendPlan,
+  compactSeq,
+  domainKey,
+  removeSnapshot,
+  type StoredSnapshot,
+  setIncluded,
+  updateSnapshot,
+  type Workspace,
+} from "./lib/workspace";
+import { deleteWorkspace, loadWorkspace, saveWorkspace } from "./lib/workspace_store";
 
 const emptyEl = document.getElementById("empty") as HTMLDivElement;
 const contentEl = document.getElementById("content") as HTMLDivElement;
@@ -31,41 +44,66 @@ const clearBtn = document.getElementById("clear") as HTMLButtonElement;
 const statusEl = document.getElementById("status") as HTMLParagraphElement;
 const chatEl = document.getElementById("chat") as HTMLDivElement;
 
-const collectSection = document.getElementById("collect-section") as HTMLDivElement;
+const collectSection = document.getElementById("collect-section") as HTMLDetailsElement;
+const snapshotSelectorEl = document.getElementById("snapshot-selector") as HTMLParagraphElement;
 const collectSelectorEl = document.getElementById("collect-selector") as HTMLInputElement;
 const collectBtn = document.getElementById("collect-btn") as HTMLButtonElement;
 const openSettingsBtn = document.getElementById("open-settings") as HTMLButtonElement;
 const collectSuggestEl = document.getElementById("collect-suggest") as HTMLDivElement;
+const collectSuggestDismissBtn = document.getElementById(
+  "collect-suggest-dismiss",
+) as HTMLButtonElement;
 const collectSuggestBtn = document.getElementById("collect-suggest-btn") as HTMLButtonElement;
 const collectCancelBtn = document.getElementById("collect-cancel-btn") as HTMLButtonElement;
 const collectStatusEl = document.getElementById("collect-status") as HTMLParagraphElement;
 const scopePickBtn = document.getElementById("scope-pick") as HTMLButtonElement;
 const scopePageBtn = document.getElementById("scope-page") as HTMLButtonElement;
+const rescanBtn = document.getElementById("scope-rescan") as HTMLButtonElement;
 const staleEl = document.getElementById("stale") as HTMLDivElement;
 const stalePickBtn = document.getElementById("stale-pick") as HTMLButtonElement;
 const stalePageBtn = document.getElementById("stale-page") as HTMLButtonElement;
-const navConfirmEl = document.getElementById("nav-confirm") as HTMLDivElement;
-const navDiscardBtn = document.getElementById("nav-discard") as HTMLButtonElement;
-const navKeepBtn = document.getElementById("nav-keep") as HTMLButtonElement;
 const attachScreenshotEl = document.getElementById("attach-screenshot") as HTMLInputElement;
-const autoAllowEl = document.getElementById("auto-allow") as HTMLInputElement;
+const toolPolicyEl = document.getElementById("tool-policy") as HTMLSelectElement;
+const hostEl = document.getElementById("host") as HTMLSpanElement;
+const menuBtn = document.getElementById("menu-btn") as HTMLButtonElement;
+const menuEl = document.getElementById("menu") as HTMLDivElement;
+const menuSettingsBtn = document.getElementById("menu-settings") as HTMLButtonElement;
+const tabConversationBtn = document.getElementById("tab-conversation") as HTMLButtonElement;
+const tabSnapshotBtn = document.getElementById("tab-snapshot") as HTMLButtonElement;
+const paneConversationEl = document.getElementById("pane-conversation") as HTMLDivElement;
+const paneSnapshotEl = document.getElementById("pane-snapshot") as HTMLDivElement;
+const snapshotCountsEl = document.getElementById("snapshot-counts") as HTMLParagraphElement;
+const composerEl = document.getElementById("composer") as HTMLDivElement;
+const trayChipsEl = document.getElementById("tray-chips") as HTMLUListElement;
+const trayMeterEl = document.getElementById("tray-meter") as HTMLParagraphElement;
+const menuDeleteBtn = document.getElementById("menu-delete-snapshots") as HTMLButtonElement;
+const emptyPickBtn = document.getElementById("empty-pick") as HTMLButtonElement;
+const emptyPageBtn = document.getElementById("empty-page") as HTMLButtonElement;
+const emptyNoteEl = document.getElementById("empty-note") as HTMLParagraphElement;
+const newChatBtn = document.getElementById("new-chat") as HTMLButtonElement;
+const confirmModal = document.getElementById("confirm-modal") as HTMLDivElement;
+const confirmText = document.getElementById("confirm-text") as HTMLParagraphElement;
+const confirmOk = document.getElementById("confirm-ok") as HTMLButtonElement;
+const confirmCancel = document.getElementById("confirm-cancel") as HTMLButtonElement;
 const secretModal = document.getElementById("secret-modal") as HTMLDivElement;
 const secretPrompt = document.getElementById("secret-prompt") as HTMLParagraphElement;
 const secretInput = document.getElementById("secret-input") as HTMLInputElement;
 
-let lastSnapshot: PageSnapshot | null = null;
-let turns: Turn[] = [];
+// The current domain's workspace: tray of snapshots plus the conversation.
+let workspace: Workspace | null = null;
+// True after a workspace was loaded from storage: the next send resends everything.
+let restored = false;
+// Domain switch requested while a question was running; applied when it ends.
+let followPending = false;
 let inFlight = false;
 let pendingTurnEl: HTMLDivElement | null = null;
 let collecting = false;
 let trackedTabId: number | null = null;
-let trackedUrl: string | null = null;
-let navConfirmShowing = false;
 
 // Agent WebSocket — one session per snapshot/conversation.
 let ws: AgentWS | null = null;
-let sessionId: string | null = null;
-let sentFirstQuery = false;
+// Stand-in for "no limit" in history_char_limit (the server needs a number).
+const NO_LIMIT_CHARS = 1_000_000_000;
 
 const AGENT_FRAMING =
   "You are helping with the web page the user is currently viewing. Below is a structured " +
@@ -88,11 +126,39 @@ const AGENT_FRAMING =
 
 // -- Session / WebSocket lifecycle ------------------------------------------
 
+function activeEntry(): StoredSnapshot | null {
+  if (!workspace) return null;
+  const id = workspace.activeId;
+  return workspace.snapshots.find((x) => x.id === id) ?? null;
+}
+
+function activeSnap(): PageSnapshot | null {
+  return activeEntry()?.snapshot ?? null;
+}
+
+function turnsList(): Turn[] {
+  return workspace?.turns ?? [];
+}
+
+function setTurns(next: Turn[]): void {
+  if (workspace) workspace = { ...workspace, turns: next };
+}
+
+/** Save the workspace; a storage failure is shown, never thrown. */
+async function persist(): Promise<void> {
+  if (!workspace) return;
+  const r = await saveWorkspace(workspace);
+  if (!r.ok) setStatus(`x ${r.error}`, "err");
+}
+
+/** New AgentForge session for the current workspace: nothing counts as sent. */
 function resetSession(): void {
   ws?.disconnect();
   ws = null;
-  sessionId = crypto.randomUUID();
-  sentFirstQuery = false;
+  restored = false;
+  if (workspace) {
+    workspace = { ...workspace, sessionId: crypto.randomUUID(), sent: {}, framed: false };
+  }
 }
 
 async function activeTabId(): Promise<number | null> {
@@ -106,75 +172,292 @@ async function ensureConnected(): Promise<AgentWS> {
     throw new Error("agentforge_base_url is not configured");
   }
   if (!ws) ws = new AgentWS(settings.agentforge_base_url, settings.agentforge_token);
-  if (!ws.isOpen()) await ws.connect(sessionId);
+  if (!ws.isOpen()) {
+    const socket = ws;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Timed out connecting to AgentForge")), 15_000);
+    });
+    try {
+      await Promise.race([socket.connect(workspace?.sessionId ?? null), timeout]);
+    } catch (e) {
+      socket.disconnect();
+      if (ws === socket) ws = null;
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   return ws;
 }
 
 // -- Rendering helpers ------------------------------------------------------
 
-function renderSnapshot(snap: PageSnapshot): void {
-  const isRescan = lastSnapshot !== null && turns.length > 0;
-  lastSnapshot = snap;
-  trackedUrl = snap.page_url;
+/** Paint the chat from the workspace's stored turns. */
+function renderChat(): void {
+  pendingTurnEl = null;
+  chatEl.replaceChildren();
+  for (const t of turnsList()) {
+    if (t.role === "user") renderUserTurn(t.content);
+    else renderAssistantTurn(t);
+  }
+}
+
+/** Show the empty state (no snapshots for this domain, or a non-web page). */
+function showEmpty(canScan = true): void {
+  contentEl.hidden = true;
+  emptyEl.hidden = false;
+  staleEl.hidden = true;
+  newChatBtn.disabled = true;
+  emptyPickBtn.disabled = !canScan;
+  emptyPageBtn.disabled = !canScan;
+  emptyNoteEl.textContent = canScan ? "" : "This page can't be scanned.";
+  hostEl.textContent = workspace?.domain ?? "";
+}
+
+/** Ask the user to confirm a destructive action; resolves true on Confirm. */
+function askConfirm(message: string, okLabel: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    confirmText.textContent = message;
+    confirmOk.textContent = okLabel;
+    confirmModal.hidden = false;
+    confirmCancel.focus();
+    const done = (value: boolean): void => {
+      confirmModal.hidden = true;
+      confirmOk.removeEventListener("click", onOk);
+      confirmCancel.removeEventListener("click", onCancel);
+      resolve(value);
+    };
+    const onOk = (): void => done(true);
+    const onCancel = (): void => done(false);
+    confirmOk.addEventListener("click", onOk);
+    confirmCancel.addEventListener("click", onCancel);
+  });
+}
+
+/** Make `domain`'s workspace the current one. */
+async function switchTo(domain: string): Promise<void> {
+  if (workspace?.domain === domain) return;
+  await persist();
+  ws?.disconnect();
+  ws = null;
+  collecting = false;
+  workspace = await loadWorkspace(domain);
+  restored =
+    workspace.turns.length > 0 || workspace.framed || Object.keys(workspace.sent).length > 0;
+  if (!workspace.sessionId) workspace = { ...workspace, sessionId: crypto.randomUUID() };
+  renderChat();
+  renderActive();
+}
+
+/** A scan, pick or re-scan arrived: add it to its domain's tray. */
+async function onCaptured(snap: PageSnapshot): Promise<void> {
+  const domain = domainKey(snap.page_url);
+  if (!domain) {
+    setStatus("i This page can't be scanned.", "");
+    return;
+  }
+  if (inFlight && workspace && workspace.domain !== domain) {
+    setStatus("i Wait for the running question before scanning another site.", "");
+    return;
+  }
+  await switchTo(domain);
+  if (!workspace) return;
+  const before = workspace.snapshots.length;
+  const r = addSnapshot(workspace, snap, Date.now());
+  if ("error" in r) {
+    setStatus(`x ${r.error}`, "err");
+    return;
+  }
+  const replaced = r.ws.snapshots.length === before;
+  workspace = r.ws;
   if (trackedTabId === null) {
     activeTabId().then((id) => {
       trackedTabId = id;
     });
   }
+  renderActive();
+  setStatus(replaced ? "Snapshot updated." : `Added snapshot #${r.entry.seq}.`, "ok");
+  await persist();
+}
 
-  if (!isRescan) {
-    turns = [];
-    pendingTurnEl = null;
-    resetSession();
-    chatEl.replaceChildren();
+/** Paint the tray chips and the size meter. */
+async function renderTray(): Promise<void> {
+  const current = workspace;
+  if (!current) return;
+  trayChipsEl.replaceChildren();
+  for (const sn of current.snapshots) {
+    const chip = document.createElement("li");
+    chip.className = "tray-chip";
+    chip.setAttribute("aria-current", String(sn.id === current.activeId));
+
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = sn.included;
+    box.setAttribute("aria-label", `Include snapshot #${sn.seq}`);
+    box.addEventListener("change", () => {
+      if (!workspace) return;
+      workspace = setIncluded(workspace, sn.id, box.checked);
+      void persist();
+      void renderTray();
+    });
+
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.className = "tray-pick";
+    pick.textContent = `#${sn.seq} ${sn.label} (${sn.scope_kind})`;
+    pick.title = sn.url;
+    pick.addEventListener("click", () => {
+      if (!workspace) return;
+      workspace = { ...workspace, activeId: sn.id };
+      void persist();
+      renderActive();
+    });
+
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "tray-x";
+    x.textContent = "\u00d7";
+    x.setAttribute("aria-label", `Remove snapshot #${sn.seq}`);
+    x.addEventListener("click", async () => {
+      if (!workspace) return;
+      const ok = await askConfirm(
+        `Remove snapshot #${sn.seq} (${sn.label})? Its saved copy is deleted.`,
+        "Remove",
+      );
+      if (!ok || !workspace) return;
+      workspace = removeSnapshot(workspace, sn.id);
+      if (!workspace.activeId && workspace.snapshots.length > 0) {
+        workspace = {
+          ...workspace,
+          activeId: workspace.snapshots[workspace.snapshots.length - 1].id,
+        };
+      }
+      void persist();
+      renderActive();
+    });
+
+    chip.append(box, pick, x);
+    trayChipsEl.append(chip);
   }
 
+  const settings = await loadSettings();
+  const limit = settings.context_chars;
+  const included = current.snapshots.filter((x) => x.included);
+  const total = included.reduce((n, x) => n + x.chars, 0);
+  const next = buildSendPlan(current, "", AGENT_FRAMING, restored).chars;
+  trayMeterEl.textContent =
+    `${included.length} included \u00b7 ${total} chars \u00b7 next question about ${next}` +
+    ` / limit ${limit > 0 ? limit : "none"}`;
+  trayMeterEl.classList.toggle("over", limit > 0 && next > limit);
+}
+
+/** Paint the scope bar, snapshot pane and collect row from the active snapshot. */
+function renderActive(): void {
+  const snap = activeSnap();
+  if (!snap) {
+    showEmpty();
+    return;
+  }
   emptyEl.hidden = true;
   staleEl.hidden = true;
-  navConfirmEl.hidden = true;
-  navConfirmShowing = false;
   contentEl.hidden = false;
+  newChatBtn.disabled = false;
+  void renderTray();
 
   if (snap.scope_kind === "element" && snap.element) {
     const e = snap.element;
     const cls = e.classes.length ? `.${e.classes.slice(0, 2).join(".")}` : "";
     const id = e.id ? `#${e.id}` : "";
     const rect = e.bounding_rect;
+    setScopeChips(e.label ? `${e.tag} / ${e.label}` : `${e.tag}${id}${cls}`, "element", e.selector);
     metaEl.textContent =
-      `scope: ${e.tag}${id}${cls} · ${Math.round(rect.width)}×${Math.round(rect.height)} · ` +
+      `${Math.round(rect.width)}×${Math.round(rect.height)} · ` +
       `${snap.anchors.length} links · ${snap.images.length} images`;
+    snapshotSelectorEl.textContent = `Selector: ${e.selector}`;
+    snapshotSelectorEl.hidden = false;
     const suggestion = e.classes.length ? `.${e.classes[0]}` : e.tag;
     collectSelectorEl.value = suggestion;
     collectSection.hidden = false;
   } else {
-    metaEl.textContent = `scope: whole page · ${snap.anchors.length} links · ${snap.images.length} images · ${snap.scripts.length} scripts`;
+    setScopeChips("Pick element", "page", "");
+    metaEl.textContent = `${snap.anchors.length} links · ${snap.images.length} images · ${snap.scripts.length} scripts`;
+    snapshotSelectorEl.hidden = true;
     collectSection.hidden = true;
+    collectSection.open = false;
     collectSelectorEl.value = "";
   }
   snapshotEl.textContent = JSON.stringify(snap, null, 2);
+  snapshotCountsEl.textContent = describeSnapshot(snap);
+  hostEl.textContent = hostnameOf(snap.page_url);
   collectSuggestEl.hidden = true;
   void clearSelectorHighlight();
   resetCollectUI();
-
-  if (isRescan) {
-    setStatus("Snapshot updated.", "ok");
-  } else {
-    setStatus("Type a question and hit Ask (or press Enter).", "");
-  }
   promptEl.focus();
 }
 
 function setStatus(text: string, kind: "" | "running" | "ok" | "err" = ""): void {
   statusEl.textContent = text;
-  statusEl.className = kind === "err" ? "err" : kind === "ok" ? "ok" : "muted";
+  statusEl.className = kind === "err" ? "status err" : kind === "ok" ? "status ok" : "status";
 }
 
-function renderUserTurn(content: string): void {
-  const div = document.createElement("div");
-  div.className = "turn-user";
-  div.textContent = content;
-  chatEl.appendChild(div);
+/** The pick chip carries the element label while an element is the scope; the
+ *  page chip is the way back to whole-page scope. */
+function setScopeChips(pickLabel: string, active: "element" | "page", selector: string): void {
+  scopePickBtn.textContent = pickLabel;
+  scopePickBtn.title = selector || "Pick an element on the page";
+  scopePickBtn.setAttribute("aria-pressed", String(active === "element"));
+  scopePageBtn.setAttribute("aria-pressed", String(active === "page"));
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
+}
+
+/** "Whole page / 23 links / 0 images / 8 scripts" style summary line. */
+function describeSnapshot(snap: PageSnapshot): string {
+  const scope =
+    snap.scope_kind === "element" && snap.element
+      ? `${snap.element.tag}${snap.element.id ? `#${snap.element.id}` : ""}`
+      : "Whole page";
+  return `${scope} / ${snap.anchors.length} links / ${snap.images.length} images / ${snap.scripts.length} scripts`;
+}
+
+/** Latency as seconds from one second up, tokens only when reported. */
+function formatTurnMeta(meta: TurnMeta): string {
+  const parts = [meta.model || "agent"];
+  if (meta.latency_ms > 0) {
+    parts.push(
+      meta.latency_ms >= 1000
+        ? `${(meta.latency_ms / 1000).toFixed(1)} s`
+        : `${meta.latency_ms} ms`,
+    );
+  }
+  if (meta.completion_tokens > 0) parts.push(`${meta.completion_tokens} tok`);
+  return parts.join(" / ");
+}
+
+function makeLabel(text: string): HTMLSpanElement {
+  const label = document.createElement("span");
+  label.className = "turn-label";
+  label.textContent = text;
+  return label;
+}
+
+function renderUserTurn(content: string): HTMLDivElement {
+  const wrap = document.createElement("div");
+  wrap.className = "turn-user";
+  const body = document.createElement("div");
+  body.className = "turn-user-body";
+  body.textContent = content;
+  wrap.append(makeLabel("You"), body);
+  chatEl.appendChild(wrap);
   scrollToBottom();
+  return wrap;
 }
 
 function renderAssistantTurn(turn: Turn): void {
@@ -183,12 +466,7 @@ function renderAssistantTurn(turn: Turn): void {
 
   const head = document.createElement("div");
   head.className = "turn-assistant-head";
-  const meta = document.createElement("p");
-  meta.className = "turn-meta";
-  meta.textContent = turn.meta
-    ? `${turn.meta.model || "agent"} · ${turn.meta.latency_ms} ms · ${turn.meta.completion_tokens} tok`
-    : "";
-  head.appendChild(meta);
+  head.appendChild(makeLabel("AskPage"));
 
   const copy = document.createElement("button");
   copy.className = "turn-copy";
@@ -215,7 +493,109 @@ function renderAssistantTurn(turn: Turn): void {
   body.append(renderMarkdown(turn.content));
   wrap.appendChild(body);
 
+  if (turn.meta) {
+    const meta = document.createElement("p");
+    meta.className = "turn-meta";
+    meta.textContent = formatTurnMeta(turn.meta);
+    wrap.appendChild(meta);
+  }
+
   chatEl.appendChild(wrap);
+  scrollToBottom();
+}
+
+/** Insert a node above the pending line so it reads in the order it happened. */
+function insertInChat(node: HTMLElement): void {
+  if (pendingTurnEl && pendingTurnEl.parentElement === chatEl) {
+    chatEl.insertBefore(node, pendingTurnEl);
+  } else {
+    chatEl.appendChild(node);
+  }
+  scrollToBottom();
+}
+
+function addToolNote(text: string, kind: "ok" | "err"): void {
+  const note = document.createElement("div");
+  note.className = kind === "err" ? "tool-note err" : "tool-note";
+  note.textContent = text;
+  insertInChat(note);
+}
+
+/** Last path segment, for "Downloaded <file>" lines. */
+function baseName(value: string): string {
+  const clean = value.split(/[?#]/)[0].replace(/\/+$/, "");
+  return clean.slice(clean.lastIndexOf("/") + 1) || value;
+}
+
+const openApprovals = new Map<string, { card: HTMLDivElement; prompt: string }>();
+
+function settleApproval(requestId: string, outcome: string): void {
+  const entry = openApprovals.get(requestId);
+  if (!entry) return;
+  openApprovals.delete(requestId);
+  entry.card.className = "approval settled";
+  const line = document.createElement("p");
+  line.textContent = `${outcome}: ${entry.prompt}`;
+  entry.card.replaceChildren(line);
+}
+
+function expireApprovals(): void {
+  for (const id of [...openApprovals.keys()]) settleApproval(id, "No answer");
+}
+
+function showApprovalCard(conn: AgentWS, requestId: string, prompt: string): void {
+  const card = document.createElement("div");
+  card.className = "approval";
+  const text = document.createElement("p");
+  text.textContent = `AgentForge wants to: ${prompt}`;
+  const row = document.createElement("div");
+  row.className = "row";
+  const allow = document.createElement("button");
+  allow.type = "button";
+  allow.className = "btn-small";
+  allow.textContent = "Allow";
+  const deny = document.createElement("button");
+  deny.type = "button";
+  deny.className = "btn-small";
+  deny.textContent = "Deny";
+  allow.addEventListener("click", () => {
+    conn.sendConfirmResponse(requestId, true, false);
+    settleApproval(requestId, "Allowed");
+  });
+  deny.addEventListener("click", () => {
+    conn.sendConfirmResponse(requestId, false, false);
+    settleApproval(requestId, "Denied");
+  });
+  row.append(allow, deny);
+  card.append(text, row);
+  openApprovals.set(requestId, { card, prompt });
+  insertInChat(card);
+  allow.focus();
+}
+
+function renderTurnError(message: string, question: string, userEl: HTMLElement): void {
+  const cancelled = message === "cancelled";
+  const box = document.createElement("div");
+  box.className = cancelled ? "turn-error neutral" : "turn-error";
+  const text = document.createElement("p");
+  text.textContent = cancelled ? "Cancelled." : `Error · ${message}`;
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn-small";
+  retry.textContent = "Retry";
+  retry.addEventListener("click", () => {
+    if (inFlight) return;
+    userEl.remove();
+    box.remove();
+    // ask() reads the field synchronously, so a draft typed meanwhile survives.
+    const draft = promptEl.value;
+    promptEl.value = question;
+    ask().catch(console.error);
+    promptEl.value = draft;
+    autosizePrompt();
+  });
+  box.append(text, retry);
+  chatEl.appendChild(box);
   scrollToBottom();
 }
 
@@ -239,41 +619,25 @@ function clearPending(): void {
 
 function scrollToBottom(): void {
   requestAnimationFrame(() => {
-    window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+    paneConversationEl.scrollTo({ top: paneConversationEl.scrollHeight, behavior: "smooth" });
   });
 }
 
 function clearConversation(): void {
-  turns = [];
+  closeMenu();
+  if (inFlight) {
+    setStatus("A question is still running. Press Stop first.", "err");
+    return;
+  }
+  setTurns([]);
   pendingTurnEl = null;
   chatEl.replaceChildren();
   resetSession();
-  setStatus("Conversation cleared. Ask anything about the same snapshot.", "");
+  if (workspace) workspace = compactSeq(workspace);
+  void renderTray();
+  setStatus("Conversation cleared. Ask anything about these snapshots.", "");
   promptEl.focus();
-}
-
-function resetForNavigation(): void {
-  lastSnapshot = null;
-  turns = [];
-  pendingTurnEl = null;
-  ws?.disconnect();
-  ws = null;
-  sessionId = null;
-  sentFirstQuery = false;
-  collecting = false;
-  chatEl.replaceChildren();
-  contentEl.hidden = true;
-  emptyEl.hidden = true;
-  staleEl.hidden = false;
-  resetCollectUI();
-}
-
-function showNavConfirm(): void {
-  navConfirmShowing = true;
-  contentEl.hidden = true;
-  emptyEl.hidden = true;
-  staleEl.hidden = true;
-  navConfirmEl.hidden = false;
+  void persist();
 }
 
 // -- Auto-collect ----------------------------------------------------------
@@ -288,7 +652,7 @@ function resetCollectUI(): void {
 }
 
 async function startCollect(): Promise<void> {
-  if (collecting || !lastSnapshot) return;
+  if (collecting || !activeSnap()) return;
   const selector = collectSelectorEl.value.trim();
   if (!selector) {
     const m = "Auto-collect needs a CSS selector — inspect a list item first.";
@@ -312,6 +676,7 @@ async function startCollect(): Promise<void> {
     return;
   }
   collecting = true;
+  collectSection.open = true;
   collectBtn.disabled = true;
   collectBtn.textContent = "Collecting…";
   collectCancelBtn.hidden = false;
@@ -365,7 +730,8 @@ function handleCollectProgress(msg: CollectProgress): void {
 }
 
 function handleCollectDone(msg: CollectDone): void {
-  if (!lastSnapshot) return;
+  const current = activeEntry();
+  if (!workspace || !current) return;
   if (msg.error) {
     collectStatusEl.textContent = `Error · ${msg.error}`;
     collectStatusEl.className = "err";
@@ -373,18 +739,20 @@ function handleCollectDone(msg: CollectDone): void {
     return;
   }
   const items = msg.items ?? [];
-  lastSnapshot.collected_items = {
-    selector: msg.selector,
-    items,
-    scrolls: msg.scrolls ?? 0,
-    elapsed_ms: msg.elapsed_ms ?? 0,
-    stopped_reason: msg.stopped_reason ?? "idle",
+  const collected: PageSnapshot = {
+    ...current.snapshot,
+    collected_items: {
+      selector: msg.selector,
+      items,
+      scrolls: msg.scrolls ?? 0,
+      elapsed_ms: msg.elapsed_ms ?? 0,
+      stopped_reason: msg.stopped_reason ?? "idle",
+    },
   };
-  // A new snapshot was sent at capture; the agent only sees it on the FIRST
-  // query. Collecting before asking augments that first payload — so reset the
-  // first-query flag isn't needed (we haven't asked yet). Keep the raw view in
-  // sync for the "Show raw snapshot" panel.
-  snapshotEl.textContent = JSON.stringify(lastSnapshot, null, 2);
+  // Collected items change the snapshot JSON, so the next query resends it.
+  workspace = updateSnapshot(workspace, current.id, collected);
+  void persist();
+  snapshotEl.textContent = JSON.stringify(collected, null, 2);
   collectStatusEl.className = "ok";
   collectStatusEl.textContent =
     `Done · ${items.length} item${items.length === 1 ? "" : "s"} ` +
@@ -431,6 +799,10 @@ async function clearSelectorHighlight(): Promise<void> {
   chrome.tabs.sendMessage(tabId, { type: "highlight-clear" }).catch(() => {});
 }
 
+// Set by "Dismiss": hides the suggestion for the question being typed. Cleared
+// when the prompt is empty again (after sending), so the next question re-checks.
+let collectSuggestDismissed = false;
+
 // Heuristic: does the question imply collecting a whole / lazy list?
 const COLLECT_INTENT_RE =
   /\b(all|every|each|entire|complete|full list|list (?:all|every|of|the)|count|how many|number of)\b/i;
@@ -439,10 +811,13 @@ const COLLECT_INTENT_RE =
  *  question, a selector is available, and we haven't collected yet. Suggest
  *  only — never auto-runs. */
 function evaluateCollectSuggest(): void {
+  // A new, empty prompt is a new question: the dismissal no longer applies.
+  if (!promptEl.value.trim()) collectSuggestDismissed = false;
   const intent = COLLECT_INTENT_RE.test(promptEl.value);
   const hasSelector = !collectSection.hidden && !!collectSelectorEl.value.trim();
-  const alreadyCollected = !!lastSnapshot?.collected_items;
-  collectSuggestEl.hidden = !(intent && hasSelector && !alreadyCollected);
+  const alreadyCollected = !!activeSnap()?.collected_items;
+  collectSuggestEl.hidden =
+    !(intent && hasSelector && !alreadyCollected) || collectSuggestDismissed;
 }
 
 collectBtn.addEventListener("click", () => {
@@ -453,6 +828,11 @@ collectCancelBtn.addEventListener("click", () => {
 });
 openSettingsBtn.addEventListener("click", () => {
   chrome.runtime.openOptionsPage();
+});
+collectSuggestDismissBtn.addEventListener("click", () => {
+  collectSuggestDismissed = true;
+  collectSuggestEl.hidden = true;
+  promptEl.focus();
 });
 collectSuggestBtn.addEventListener("click", () => {
   collectSuggestEl.hidden = true;
@@ -477,37 +857,44 @@ scopePageBtn.addEventListener("click", async () => {
   });
 });
 
-stalePickBtn.addEventListener("click", async () => {
+rescanBtn.addEventListener("click", async () => {
+  const tabId = await activeTabId();
+  const current = activeSnap();
+  if (!tabId || !current) return;
+  await ensureContentScript(tabId);
+  const selector = current.scope_kind === "element" ? current.element?.selector : "";
+  const msg = selector ? { type: "rescan-element", selector } : { type: "scan-page" };
+  chrome.tabs
+    .sendMessage(tabId, msg)
+    .then((res) => {
+      if (res?.error === "element-not-found") {
+        setStatus("Element not found on the page any more. Pick it again.", "err");
+      }
+    })
+    .catch((e) => {
+      setStatus(`Couldn't reach content script: ${e}`, "err");
+    });
+});
+
+async function sendToActiveTab(type: "toggle-inspect" | "scan-page"): Promise<void> {
   const tabId = await activeTabId();
   if (!tabId) return;
   trackedTabId = tabId;
-  await ensureContentScript(tabId);
-  chrome.tabs.sendMessage(tabId, { type: "toggle-inspect" }).catch((e) => {
+  try {
+    await ensureContentScript(tabId);
+    await chrome.tabs.sendMessage(tabId, { type });
+  } catch (e) {
     setStatus(`Couldn't reach content script: ${e}`, "err");
-  });
-});
+    emptyNoteEl.textContent = "Couldn't reach this page. Reload it and try again.";
+  }
+}
 
-stalePageBtn.addEventListener("click", async () => {
-  const tabId = await activeTabId();
-  if (!tabId) return;
-  trackedTabId = tabId;
-  await ensureContentScript(tabId);
-  chrome.tabs.sendMessage(tabId, { type: "scan-page" }).catch((e) => {
-    setStatus(`Couldn't reach content script: ${e}`, "err");
-  });
-});
-
-navDiscardBtn.addEventListener("click", () => {
-  navConfirmShowing = false;
-  navConfirmEl.hidden = true;
-  resetForNavigation();
-});
-
-navKeepBtn.addEventListener("click", () => {
-  navConfirmShowing = false;
-  navConfirmEl.hidden = true;
-  contentEl.hidden = false;
-});
+for (const btn of [stalePickBtn, emptyPickBtn]) {
+  btn.addEventListener("click", () => void sendToActiveTab("toggle-inspect"));
+}
+for (const btn of [stalePageBtn, emptyPageBtn]) {
+  btn.addEventListener("click", () => void sendToActiveTab("scan-page"));
+}
 
 // Live red-dashed highlight of the targeted selector while editing it.
 collectSelectorEl.addEventListener("focus", () => {
@@ -543,13 +930,12 @@ function handleConfirm(conn: AgentWS, msg: Record<string, unknown>): void {
   const requestId = typeof msg.request_id === "string" ? msg.request_id : "";
   const prompt = typeof msg.prompt === "string" ? msg.prompt : "Allow this action?";
   if (!requestId) return;
-  if (autoAllowEl.checked) {
+  if (toolPolicyEl.value === "auto") {
     conn.sendConfirmResponse(requestId, true, true);
     updatePending(`auto-allowed: ${prompt}`);
     return;
   }
-  const ok = window.confirm(`AgentForge wants to:\n\n${prompt}\n\nAllow?`);
-  conn.sendConfirmResponse(requestId, ok, false);
+  showApprovalCard(conn, requestId, prompt);
 }
 
 function handleSecret(conn: AgentWS, msg: Record<string, unknown>): void {
@@ -595,6 +981,8 @@ function runAgentTurn(
       if (graceTimer) clearTimeout(graceTimer);
       conn.off("agent.config", onConfig);
       conn.off("tool.call", onTool);
+      conn.off("agent.tool_exec", onToolExec);
+      conn.off("confirm.timeout", onConfirmTimeout);
       conn.off("agent.summary", onSummary);
       conn.off("agent.result", onResult);
       conn.off("agent.error", onError);
@@ -623,6 +1011,32 @@ function runAgentTurn(
     const onTool = (m: Record<string, unknown>): void => {
       const name = typeof m.name === "string" ? m.name : "tool";
       updatePending(`running ${name}…`);
+    };
+    const runningArgs = new Map<string, Record<string, unknown>>();
+    const onToolExec = (m: Record<string, unknown>): void => {
+      const name = typeof m.name === "string" ? m.name : "";
+      const key = `${m.iteration}:${name}`;
+      if (m.status === "running") {
+        if (m.args && typeof m.args === "object") {
+          runningArgs.set(key, m.args as Record<string, unknown>);
+        }
+        return;
+      }
+      if (m.status !== "done" || (name !== "download_file" && name !== "write_file")) return;
+      if (m.is_error === true) {
+        addToolNote(`x ${name} failed`, "err");
+        return;
+      }
+      // Only report success the tool reported itself.
+      const args = runningArgs.get(key) ?? {};
+      const target = [args.destination, args.path, args.url].find(
+        (v): v is string => typeof v === "string" && v.length > 0,
+      );
+      const verb = name === "download_file" ? "Downloaded" : "Saved";
+      addToolNote(`* ${verb} ${target ? baseName(target) : "file"}`, "ok");
+    };
+    const onConfirmTimeout = (m: Record<string, unknown>): void => {
+      if (typeof m.request_id === "string") settleApproval(m.request_id, "Timed out");
     };
     const onSummary = (m: Record<string, unknown>): void => {
       if (typeof m.elapsed === "number") latencyMs = Math.round(m.elapsed * 1000);
@@ -654,6 +1068,8 @@ function runAgentTurn(
 
     conn.on("agent.config", onConfig);
     conn.on("tool.call", onTool);
+    conn.on("agent.tool_exec", onToolExec);
+    conn.on("confirm.timeout", onConfirmTimeout);
     conn.on("agent.summary", onSummary);
     conn.on("agent.result", onResult);
     conn.on("agent.error", onError);
@@ -666,11 +1082,15 @@ function runAgentTurn(
 }
 
 async function ask(): Promise<void> {
-  if (inFlight || !lastSnapshot) return;
+  if (inFlight || !workspace) return;
   const question = promptEl.value.trim();
   if (!question) {
     setStatus("Please type a question first.", "err");
     promptEl.focus();
+    return;
+  }
+  if (!workspace.snapshots.some((x) => x.included)) {
+    setStatus("x Include at least one snapshot.", "err");
     return;
   }
   inFlight = true;
@@ -678,28 +1098,39 @@ async function ask(): Promise<void> {
   promptEl.disabled = true;
   setStatus("Contacting agent…", "running");
 
-  turns.push({ role: "user", content: question });
-  renderUserTurn(question);
+  setTurns([...turnsList(), { role: "user", content: question }]);
+  const userEl = renderUserTurn(question);
   promptEl.value = "";
+  collectSuggestDismissed = false;
+  autosizePrompt();
   showPending();
 
   try {
-    const conn = await ensureConnected();
-
     let attachments: Attachment[] | undefined;
-    if (attachScreenshotEl.checked && sessionId) {
+    let screenshotFailed = false;
+    if (attachScreenshotEl.checked) {
       setStatus("Capturing viewport…", "running");
       const blob = await captureViewportBlob();
-      if (blob) {
+      if (!blob) {
+        screenshotFailed = true;
+        setStatus("Screenshot failed (could not capture the tab). Sending text only.", "err");
+      } else if (!workspace?.sessionId) {
+        screenshotFailed = true;
+        setStatus("Screenshot skipped (no active session). Sending text only.", "err");
+      } else {
         try {
-          attachments = [await uploadFile(sessionId, blob, `viewport-${Date.now()}.png`)];
+          attachments = [await uploadFile(workspace.sessionId, blob, `viewport-${Date.now()}.png`)];
         } catch (e) {
-          setStatus(`Screenshot upload failed — sending text-only. (${e})`, "err");
+          screenshotFailed = true;
+          setStatus(`Screenshot upload failed. Sending text only. (${e})`, "err");
         }
       }
       // One-shot: reset so follow-ups don't silently re-capture.
       attachScreenshotEl.checked = false;
     }
+
+    if (!screenshotFailed) setStatus("Contacting agent…", "running");
+    const conn = await ensureConnected();
 
     const settings = await loadSettings();
     // Always request the shell-free "browser" tool profile so the agent calls
@@ -710,29 +1141,33 @@ async function ask(): Promise<void> {
     // A full whole-page snapshot (MAX_PAGE_TEXT_CHARS + links/meta/collected_items
     // + framing) can run ~40 KB; request enough to hold it. AgentForge clamps this
     // to its own safe ceiling, so over-asking is harmless.
-    const overrides: QueryOverrides = { tool_profile: "browser", history_char_limit: 48000 };
+    // context_chars 0 = no limit; AgentForge has no ceiling, so send a huge value.
+    const overrides: QueryOverrides = {
+      tool_profile: "browser",
+      history_char_limit: settings.context_chars > 0 ? settings.context_chars : NO_LIMIT_CHARS,
+    };
     if (settings.provider.trim()) overrides.provider = settings.provider.trim();
+    if (settings.effort.trim()) overrides.effort = settings.effort.trim();
 
-    // On follow-ups the full snapshot is not resent (too large). The server now
-    // preserves the ask-page snapshot in conversation history, so the agent still
-    // has the page as context. Keep a light page reference but do NOT tell it to
-    // web_fetch — the page may be local/unfetchable, and answers should come from
-    // the snapshot + conversation unless the user explicitly asks to act.
-    const followupPrefix = lastSnapshot.page_url
-      ? `[Continuing about the same page (${lastSnapshot.page_url}). Its snapshot is earlier in this conversation — use that as your context.]\n`
-      : "";
-    const text = sentFirstQuery
-      ? `@agent ${followupPrefix}${question}`
-      : `@agent ${AGENT_FRAMING}\n\n[Page snapshot]\n${JSON.stringify(lastSnapshot)}\n\nUser: ${question}`;
+    const plan = buildSendPlan(workspace, question, AGENT_FRAMING, restored);
+    const text = plan.text;
 
     setStatus("Agent working…", "running");
     const result = await runAgentTurn(conn, text, attachments, overrides);
     clearPending();
-    sentFirstQuery = true;
+    restored = false;
     const assistantTurn: Turn = { role: "assistant", content: result.text, meta: result.meta };
-    turns.push(assistantTurn);
+    if (workspace) {
+      workspace = {
+        ...workspace,
+        sent: plan.sentUpdate,
+        framed: plan.framed,
+        turns: [...workspace.turns, assistantTurn],
+      };
+    }
     renderAssistantTurn(assistantTurn);
-    const exchanges = Math.floor(turns.length / 2);
+    void persist();
+    const exchanges = Math.floor(turnsList().length / 2);
     setStatus(`${exchanges} exchange${exchanges === 1 ? "" : "s"} in this conversation.`, "ok");
   } catch (e) {
     clearPending();
@@ -741,14 +1176,20 @@ async function ask(): Promise<void> {
       message === "cancelled" ? "Cancelled." : `Error · ${message}`,
       message === "cancelled" ? "" : "err",
     );
-    // Roll back the user turn so the next Ask doesn't carry a half exchange.
-    turns.pop();
-    chatEl.lastElementChild?.remove();
+    // Keep the question on screen and offer a retry; drop it from the turn
+    // list so the exchange count stays honest.
+    setTurns(turnsList().slice(0, -1));
+    renderTurnError(message, question, userEl);
   } finally {
+    expireApprovals();
     inFlight = false;
     askBtn.textContent = "Ask";
     promptEl.disabled = false;
     promptEl.focus();
+    if (followPending) {
+      followPending = false;
+      void followActiveTab();
+    }
   }
 }
 
@@ -765,20 +1206,116 @@ askBtn.addEventListener("click", () => {
 
 // Enter sends, Shift+Enter inserts a newline (sysbar pattern).
 promptEl.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     if (!inFlight) ask().catch(console.error);
   }
 });
 // Surface the "collect first?" suggestion as the question is typed.
-promptEl.addEventListener("input", evaluateCollectSuggest);
+promptEl.addEventListener("input", () => {
+  autosizePrompt();
+  evaluateCollectSuggest();
+});
 
-clearBtn.addEventListener("click", clearConversation);
+/** Grow the field with its content; the CSS max-height caps it and scrolls. */
+function autosizePrompt(): void {
+  promptEl.style.height = "auto";
+  promptEl.style.height = `${promptEl.scrollHeight}px`;
+}
+
+// -- Header menu and tabs ---------------------------------------------------
+
+menuDeleteBtn.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  closeMenu();
+  if (!workspace) return;
+  const domain = workspace.domain;
+  const ok = await askConfirm(
+    `Delete all snapshots and the conversation for ${domain}? This can't be undone.`,
+    "Delete all",
+  );
+  if (!ok) return;
+  if (inFlight) {
+    setStatus("A question is still running. Press Stop first.", "err");
+    return;
+  }
+  ws?.disconnect();
+  ws = null;
+  await deleteWorkspace(domain);
+  workspace = null;
+  await switchTo(domain);
+  setStatus(`Deleted all snapshots for ${domain}.`, "");
+});
+
+function closeMenu(): void {
+  menuEl.hidden = true;
+  menuBtn.setAttribute("aria-expanded", "false");
+}
+
+menuBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = menuEl.hidden;
+  menuEl.hidden = !open;
+  menuBtn.setAttribute("aria-expanded", String(open));
+});
+document.addEventListener("click", (e) => {
+  if (!menuEl.hidden && !menuEl.contains(e.target as Node)) closeMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !menuEl.hidden) {
+    closeMenu();
+    menuBtn.focus();
+  }
+});
+menuSettingsBtn.addEventListener("click", () => {
+  closeMenu();
+  chrome.runtime.openOptionsPage();
+});
+
+let conversationScrollTop = 0;
+let snapshotScrollTop = 0;
+
+/** Both panes stay in the DOM so the draft survives a tab switch. Hiding a pane
+ *  can reset its scroll offset, so remember and restore it. */
+function showTab(tab: "conversation" | "snapshot"): void {
+  const snap = tab === "snapshot";
+  if (snap === !paneSnapshotEl.hidden) return;
+  if (snap) conversationScrollTop = paneConversationEl.scrollTop;
+  else snapshotScrollTop = paneSnapshotEl.scrollTop;
+
+  paneConversationEl.hidden = snap;
+  paneSnapshotEl.hidden = !snap;
+  composerEl.hidden = snap;
+  tabConversationBtn.setAttribute("aria-selected", String(!snap));
+  tabSnapshotBtn.setAttribute("aria-selected", String(snap));
+  if (snap) paneSnapshotEl.scrollTop = snapshotScrollTop;
+  else paneConversationEl.scrollTop = conversationScrollTop;
+}
+
+tabConversationBtn.addEventListener("click", () => showTab("conversation"));
+tabSnapshotBtn.addEventListener("click", () => showTab("snapshot"));
+
+/** Clear the conversation after a confirmation (skipped when there is nothing to lose). */
+async function confirmClear(): Promise<void> {
+  closeMenu();
+  if (turnsList().length > 0) {
+    const ok = await askConfirm(
+      "Start a new chat? The current conversation is cleared. Snapshots stay.",
+      "New chat",
+    );
+    if (!ok) return;
+  }
+  clearConversation();
+}
+
+clearBtn.addEventListener("click", () => void confirmClear());
+newChatBtn.addEventListener("click", () => void confirmClear());
 
 copySnapshotBtn.addEventListener("click", async () => {
-  if (!lastSnapshot) return;
+  const current = activeSnap();
+  if (!current) return;
   try {
-    await navigator.clipboard.writeText(JSON.stringify(lastSnapshot, null, 2));
+    await navigator.clipboard.writeText(JSON.stringify(current, null, 2));
     const orig = copySnapshotBtn.textContent;
     copySnapshotBtn.textContent = "Copied!";
     setTimeout(() => {
@@ -791,7 +1328,7 @@ copySnapshotBtn.addEventListener("click", async () => {
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === "snapshot" && (msg as MsgSnapshot).snapshot) {
-    renderSnapshot((msg as MsgSnapshot).snapshot);
+    void onCaptured((msg as MsgSnapshot).snapshot);
   } else if (msg?.type === "collect-progress") {
     handleCollectProgress(msg as CollectProgress);
   } else if (msg?.type === "collect-done") {
@@ -807,45 +1344,68 @@ async function drainPendingSnapshot(): Promise<void> {
     const { pendingSnapshot } = await chrome.storage.session.get("pendingSnapshot");
     if (pendingSnapshot) {
       await chrome.storage.session.remove("pendingSnapshot");
-      renderSnapshot(pendingSnapshot as PageSnapshot);
+      await onCaptured(pendingSnapshot as PageSnapshot);
     }
   } catch (e) {
     console.warn("[askpage-sidepanel] drain pending snapshot failed", e);
   }
 }
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (trackedTabId === null || tabId !== trackedTabId) return;
-  if (!lastSnapshot && !trackedUrl) return;
-  if (navConfirmShowing) return;
-
-  const urlChanged = typeof changeInfo.url === "string" && changeInfo.url !== trackedUrl;
-  const reloaded = changeInfo.status === "complete" && lastSnapshot !== null;
-
-  if (urlChanged || reloaded) {
-    trackedUrl = changeInfo.url ?? trackedUrl;
-
-    const hasConversation = turns.some((t) => t.role === "assistant");
-    if (hasConversation) {
-      navConfirmShowing = true;
-      loadSettings().then((settings) => {
-        if (settings.confirm_on_nav) {
-          showNavConfirm();
-        } else {
-          navConfirmShowing = false;
-          resetForNavigation();
-        }
-      });
-      return;
-    }
-    resetForNavigation();
+function sameUrl(a: string, b: string): boolean {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    x.hash = "";
+    y.hash = "";
+    return x.href === y.href;
+  } catch {
+    return a === b;
   }
+}
+
+/** Follow a tab: switch to its domain's workspace and say if the page is not in the tray. */
+async function followTab(tab: { id?: number; url?: string } | undefined): Promise<void> {
+  trackedTabId = tab?.id ?? null;
+  const domain = tab?.url ? domainKey(tab.url) : null;
+  if (inFlight) {
+    followPending = true;
+    setStatus("i Waiting for the running question…", "running");
+    return;
+  }
+  if (!domain || !tab?.url) {
+    await persist();
+    workspace = null;
+    ws?.disconnect();
+    ws = null;
+    chatEl.replaceChildren();
+    showEmpty(false);
+    return;
+  }
+  await switchTo(domain);
+  if (!workspace || workspace.snapshots.length === 0) {
+    showEmpty();
+    return;
+  }
+  const url = tab.url;
+  staleEl.hidden = workspace.snapshots.some((x) => sameUrl(x.url, url));
+}
+
+async function followActiveTab(): Promise<void> {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  await followTab(tab);
+}
+
+chrome.tabs.onActivated.addListener(() => {
+  void followActiveTab();
 });
 
-drainPendingSnapshot().catch(console.error);
-
-activeTabId().then((id) => {
-  trackedTabId = id;
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url === undefined && changeInfo.status !== "complete") return;
+  chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+    if (tab?.id === tabId) void followTab(tab);
+  });
 });
+
+drainPendingSnapshot().then(followActiveTab).catch(console.error);
 
 console.log("[askpage-sidepanel] loaded");

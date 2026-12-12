@@ -37,6 +37,7 @@
       #status { font-size: 12px; }
       .picker { display: flex; gap: 6px; align-items: center; }
       .picker select { flex: 1; padding: 6px 8px; font-size: 13px; border-radius: 4px; border: 1px solid rgba(127, 127, 127, 0.35); background: rgba(127, 127, 127, 0.06); color: inherit; }
+      select.full { width: 100%; padding: 6px 8px; font-size: 13px; border-radius: 4px; border: 1px solid rgba(127, 127, 127, 0.35); background: rgba(127, 127, 127, 0.06); color: inherit; }
       .iconbtn { padding: 4px 8px; font-size: 14px; }
       input[type="url"], input[type="password"] {
         width: 100%;
@@ -76,19 +77,39 @@
         <button type="button" id="refresh" class="iconbtn" title="Re-fetch providers">&#x21bb;</button>
       </div>
     </div>
+    <div>
+      <label for="effort">Effort</label>
+      <select id="effort" class="full"></select>
+      <p class="muted" id="effort-hint" style="margin: 4px 0 0 0;"></p>
+    </div>
     <div class="actions" id="conn-actions">
       <button type="button" id="conn-save">Save</button>
       <button type="button" id="conn-test">Test connection</button>
       <span id="conn-status"></span>
     </div>
 
-    <h2>Behavior</h2>
-    <label class="checkbox-row">
-      <input type="checkbox" id="confirm-on-nav" />
-      Confirm before discarding conversations
-    </label>
+    <h2>Limits</h2>
+    <div class="grid">
+      <label>Page text per snapshot (chars)
+        <input id="snapshot-text-chars" type="number" min="0" />
+      </label>
+      <label>Context kept per message (chars)
+        <input id="context-chars" type="number" min="0" />
+      </label>
+      <label>Links per snapshot
+        <input id="snapshot-max-links" type="number" min="0" />
+      </label>
+      <label>Images per snapshot
+        <input id="snapshot-max-images" type="number" min="0" />
+      </label>
+      <label>Scripts per snapshot
+        <input id="snapshot-max-scripts" type="number" min="0" />
+      </label>
+    </div>
     <p class="muted small" style="margin: 4px 0 0 0;">
-      When a page navigates or reloads, ask before clearing an active conversation.
+      0 means no limit. The first limits how much text a scan or picked element puts into the snapshot.
+      The next three cap how many links, images and scripts are listed. The context field is how much of each earlier message (including snapshots) AgentForge keeps on follow-ups.
+      Large values cost tokens and can exceed the model's context window.
     </p>
 
     <h2>Auto-collect</h2>

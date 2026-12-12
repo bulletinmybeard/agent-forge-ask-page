@@ -97,12 +97,12 @@ Settings live in `chrome.storage.local`, edited on the options page:
 | `agentforge_base_url` | `http://localhost:8100` | AgentForge base URL |
 | `agentforge_token` | _(empty)_ | Optional API key. Rides as a WS subprotocol + `Authorization` header. Blank = no auth |
 | `provider` | `ollama` | Selected provider. The model list comes from `/api/providers` |
+| `effort` | _(empty)_ | Effort level sent as `overrides.effort`. Levels come from `/api/effort-levels`. Blank = server default |
 | `collect_max_items` | `1000` | Auto-collect: stop after N items |
 | `collect_max_scrolls` | `50` | Auto-collect: stop after N scrolls |
 | `collect_idle` | `3` | Auto-collect: idle scrolls before stopping |
 | `collect_timeout_s` | `60` | Auto-collect: hard time cap |
 | `collect_wait_ms` | `1200` | Auto-collect: wait between scrolls |
-| `confirm_on_nav` | `true` | Ask before discarding an active conversation when the page navigates or reloads |
 
 ## Permissions
 
@@ -120,6 +120,8 @@ No `debugger` permission. Keeps the "this extension is using debugger" warning b
 ## Requirements
 
 A running AgentForge stack reachable from the browser, exposing `/ws/chat`, `/api/providers`, `/api/health`, and `/api/upload/{session_id}`. See [AgentForge](https://github.com/bulletinmybeard/agent-forge).
+
+[AgentForge 0.22.0](https://github.com/bulletinmybeard/agent-forge/releases/tag/v0.22.0) or newer is needed for the effort level (`/api/effort-levels`, `overrides.effort`) and the context limit (`overrides.history_char_limit`). On older versions AskPage still works: the effort dropdown shows "unavailable" and the setting is not sent as a working override.
 
 ## License
 

@@ -24,38 +24,44 @@ import type {
   Viewport,
 } from "./types";
 
-const MAX_TEXT_CHARS = 8000; // truncate element-scoped text to keep the prompt sane
-const MAX_PAGE_TEXT_CHARS = 24000; // whole-page scans want everything, so a looser cap
-const MAX_ANCHORS = 200; // hard cap so a 5000-link page doesn't blow up
-const MAX_IMAGES = 100;
-const MAX_SCRIPTS = 100;
 const OUTLINE_MAX_DEPTH = 4; // how deep to render the tag outline
 const OUTLINE_MAX_NODES = 200;
 
-export function captureElement(target: Element): PageSnapshot {
+/** Snapshot size limits. 0 (or omitted) means no limit. */
+export interface CaptureLimits {
+  text?: number;
+  links?: number;
+  images?: number;
+  scripts?: number;
+}
+
+/** Loop bound for a limit where 0 means unlimited. */
+const cap = (n: number | undefined): number => (n && n > 0 ? n : Number.POSITIVE_INFINITY);
+
+export function captureElement(target: Element, limits: CaptureLimits = {}): PageSnapshot {
   return {
     scope_kind: "element",
     page_url: window.location.href,
     page_meta: capturePageMeta(),
     environment: captureEnvironment(),
-    element: snapshotElement(target),
-    anchors: collectAnchors(target),
-    images: collectImages(target),
-    scripts: collectScripts(),
+    element: snapshotElement(target, limits.text ?? 0),
+    anchors: collectAnchors(target, limits.links),
+    images: collectImages(target, limits.images),
+    scripts: collectScripts(limits.scripts),
   };
 }
 
-export function capturePage(): PageSnapshot {
+export function capturePage(limits: CaptureLimits = {}): PageSnapshot {
   const root = document.body;
   return {
     scope_kind: "page",
     page_url: window.location.href,
     page_meta: capturePageMeta(),
     environment: captureEnvironment(),
-    element: snapshotElement(root, MAX_PAGE_TEXT_CHARS),
-    anchors: collectAnchors(root),
-    images: collectImages(root),
-    scripts: collectScripts(),
+    element: snapshotElement(root, limits.text ?? 0),
+    anchors: collectAnchors(root, limits.links),
+    images: collectImages(root, limits.images),
+    scripts: collectScripts(limits.scripts),
   };
 }
 
@@ -63,7 +69,7 @@ export function capturePage(): PageSnapshot {
 // Element snapshot
 // ---------------------------------------------------------------------------
 
-function snapshotElement(el: Element, maxChars: number = MAX_TEXT_CHARS): ElementInfo {
+function snapshotElement(el: Element, maxChars: number): ElementInfo {
   const rect = el.getBoundingClientRect();
   const attrs: Record<string, string> = {};
   for (const attr of Array.from(el.attributes)) {
@@ -72,8 +78,9 @@ function snapshotElement(el: Element, maxChars: number = MAX_TEXT_CHARS): Elemen
     attrs[attr.name] = attr.value;
   }
   const rawText = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-  const truncated = rawText.length > maxChars;
-  const text = truncated ? rawText.slice(0, maxChars) : rawText;
+  const limit = maxChars > 0 ? maxChars : Number.POSITIVE_INFINITY;
+  const truncated = rawText.length > limit;
+  const text = truncated ? rawText.slice(0, limit) : rawText;
   return {
     tag: el.tagName.toLowerCase(),
     id: el.id || null,
@@ -81,12 +88,64 @@ function snapshotElement(el: Element, maxChars: number = MAX_TEXT_CHARS): Elemen
       typeof el.className === "string"
         ? el.className.split(/\s+/).filter(Boolean)
         : Array.from(el.classList),
+    label: elementLabel(el),
+    selector: buildSelector(el),
     attributes: attrs,
     bounding_rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
     text,
     text_truncated: truncated,
     outline: buildOutline(el),
   };
+}
+
+const MAX_LABEL_CHARS = 48;
+
+function cleanText(value: string | null | undefined): string {
+  return (value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Short label for the scope chip: aria-label, aria-labelledby, title, then the
+ *  first heading inside. Null when none of those exist. */
+function elementLabel(el: Element): string | null {
+  const labelledby = (el.getAttribute("aria-labelledby") ?? "")
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent ?? "")
+    .join(" ");
+  const raw =
+    cleanText(el.getAttribute("aria-label")) ||
+    cleanText(labelledby) ||
+    cleanText(el.getAttribute("title")) ||
+    cleanText(el.querySelector("h1, h2, h3, h4")?.textContent);
+  if (!raw) return null;
+  return raw.length > MAX_LABEL_CHARS ? `${raw.slice(0, MAX_LABEL_CHARS - 1)}…` : raw;
+}
+
+/** CSS path from the nearest uniquely identified ancestor (or body) down to el. */
+function buildSelector(el: Element): string {
+  const parts: string[] = [];
+  let node: Element | null = el;
+  while (node) {
+    const tag = node.tagName.toLowerCase();
+    if (tag === "body" || tag === "html") {
+      parts.unshift(tag);
+      break;
+    }
+    const id = node.id ? `#${CSS.escape(node.id)}` : "";
+    if (id && document.querySelectorAll(id).length === 1) {
+      parts.unshift(id);
+      break;
+    }
+    const current: Element = node;
+    const parent: Element | null = current.parentElement;
+    let part = tag;
+    if (parent) {
+      const same = Array.from(parent.children).filter((c) => c.tagName === current.tagName);
+      if (same.length > 1) part += `:nth-of-type(${same.indexOf(current) + 1})`;
+    }
+    parts.unshift(part);
+    node = parent;
+  }
+  return parts.join(" > ");
 }
 
 /** Tag-only nested outline of the element subtree. Skips <script>,
@@ -115,10 +174,10 @@ function buildOutline(root: Element): string {
 // Anchors / images / scripts
 // ---------------------------------------------------------------------------
 
-function collectAnchors(root: Element): AnchorInfo[] {
+function collectAnchors(root: Element, max?: number): AnchorInfo[] {
   const anchors: AnchorInfo[] = [];
   const links = root.querySelectorAll("a[href]");
-  for (let i = 0; i < links.length && anchors.length < MAX_ANCHORS; i++) {
+  for (let i = 0; i < links.length && anchors.length < cap(max); i++) {
     const a = links[i] as HTMLAnchorElement;
     anchors.push({
       href: a.href,
@@ -130,10 +189,10 @@ function collectAnchors(root: Element): AnchorInfo[] {
   return anchors;
 }
 
-function collectImages(root: Element): ImageInfo[] {
+function collectImages(root: Element, max?: number): ImageInfo[] {
   const images: ImageInfo[] = [];
   const imgs = root.querySelectorAll("img");
-  for (let i = 0; i < imgs.length && images.length < MAX_IMAGES; i++) {
+  for (let i = 0; i < imgs.length && images.length < cap(max); i++) {
     const img = imgs[i] as HTMLImageElement;
     images.push({
       src: img.currentSrc || img.src,
@@ -145,10 +204,10 @@ function collectImages(root: Element): ImageInfo[] {
   return images;
 }
 
-function collectScripts(): ScriptInfo[] {
+function collectScripts(max?: number): ScriptInfo[] {
   const scripts: ScriptInfo[] = [];
   const list = document.querySelectorAll("script");
-  for (let i = 0; i < list.length && scripts.length < MAX_SCRIPTS; i++) {
+  for (let i = 0; i < list.length && scripts.length < cap(max); i++) {
     const s = list[i] as HTMLScriptElement;
     scripts.push({
       src: s.src || null,

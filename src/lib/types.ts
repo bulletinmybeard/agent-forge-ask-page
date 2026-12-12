@@ -21,6 +21,8 @@ export interface ElementInfo {
   tag: string;
   id: string | null;
   classes: string[];
+  label: string | null;
+  selector: string;
   attributes: Record<string, string>;
   bounding_rect: BoundingRect;
   /** Plain text content, truncated to MAX_TEXT_CHARS. */
@@ -175,26 +177,46 @@ export interface Settings {
   // (server-side API-key auth is optional).
   agentforge_token: string;
   provider: string;
+  effort: string;
   // Auto-collect tuning (edited on the options page, read at collect time).
   collect_max_items: number;
   collect_max_scrolls: number;
   collect_idle: number; // consecutive idle scrolls before stopping
   collect_timeout_s: number;
   collect_wait_ms: number; // wait between scrolls
-  confirm_on_nav: boolean;
+  // Max page/element text in a snapshot (chars). 0 = no limit.
+  snapshot_text_chars: number;
+  // history_char_limit sent to AgentForge: how much of each earlier message the
+  // agent keeps on follow-ups. 0 = no limit.
+  context_chars: number;
+  // Max links / images / scripts listed in a snapshot. 0 = no limit.
+  snapshot_max_links: number;
+  snapshot_max_images: number;
+  snapshot_max_scripts: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   agentforge_base_url: "http://localhost:8100",
   agentforge_token: "",
   provider: "ollama",
+  effort: "",
   collect_max_items: 1000,
   collect_max_scrolls: 50,
   collect_idle: 3,
   collect_timeout_s: 60,
   collect_wait_ms: 1200,
-  confirm_on_nav: true,
+  snapshot_text_chars: 24000,
+  context_chars: 200000,
+  snapshot_max_links: 200,
+  snapshot_max_images: 100,
+  snapshot_max_scripts: 100,
 };
+
+/** Response of GET /api/effort-levels. Only the names are used here. */
+export interface EffortLevels {
+  default: string;
+  levels: { name: string }[];
+}
 
 export interface ProfileEntry {
   name: string;

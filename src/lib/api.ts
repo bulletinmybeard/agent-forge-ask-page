@@ -11,13 +11,14 @@
 import {
   type Attachment,
   DEFAULT_SETTINGS,
+  type EffortLevels,
   type ProfileEntry,
   type ProfileList,
   type Settings,
 } from "./types";
 
 export async function loadSettings(): Promise<Settings> {
-  const data = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const data = await chrome.storage.local.get({ ...DEFAULT_SETTINGS });
   return { ...DEFAULT_SETTINGS, ...data } as Settings;
 }
 
@@ -90,6 +91,28 @@ export async function loadProfiles(): Promise<ProfileList> {
   }
   profiles.sort((a, b) => a.name.localeCompare(b.name));
   return { providers, profiles };
+}
+
+/** Fetch the effort levels (`/api/effort-levels`). Rejects on older AgentForge
+ *  versions that don't serve it, so callers can hide the picker. */
+export async function loadEffortLevels(): Promise<EffortLevels> {
+  const settings = await loadSettings();
+  if (!settings.agentforge_base_url.trim()) {
+    throw new Error("agentforge_base_url is not configured");
+  }
+  const headers: Record<string, string> = {};
+  const token = settings.agentforge_token.trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const resp = await fetch(
+    `${settings.agentforge_base_url.replace(/\/+$/, "")}/api/effort-levels`,
+    { headers },
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const body = (await resp.json()) as Partial<EffortLevels>;
+  const levels = (body.levels ?? []).filter((l) => typeof l?.name === "string");
+  return { default: body.default ?? "medium", levels };
 }
 
 /** Hit `/api/health` — used by the Settings "Test connection" button. */
